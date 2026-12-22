@@ -4,6 +4,7 @@ description = "A dead simple notes app for Android"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish = false
 
 [lib]

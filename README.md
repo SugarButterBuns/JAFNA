@@ -62,3 +62,7 @@ the bytecode for two empty classes whose methods are all implemented in Rust.
 | `android/` | Manifest, theme and icon |
 
 Each note is a small JSON file in the app's private storage.
+
+## License
+
+[MIT](LICENSE)
