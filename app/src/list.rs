@@ -1,12 +1,14 @@
-//! The first screen: every note, plus backup and restore.
+//! The first screen: every note, plus the settings, backup and restore. Holding a note selects it,
+//! so that several can be deleted at once.
 
+use crate::lock;
 use crate::note::Note;
 use crate::store::Store;
 use crate::theme::{self, Theme};
 use crate::ui::{self, MATCH, PACKAGE, Ui, WRAP, call, call_super, native, new};
 use jni::errors::{Error, Result};
-use jni::objects::{JByteArray, JObject, JString, Weak};
-use jni::sys::{jint, jlong};
+use jni::objects::{Global, JByteArray, JObject, JString, Weak};
+use jni::sys::{jboolean, jint, jlong};
 use jni::{Env, EnvUnowned, jni_sig, jni_str};
 use std::sync::Mutex;
 
@@ -16,6 +18,11 @@ const NEW_CHECKLIST: jint = 3;
 const BACKUP: jint = 4;
 const RESTORE: jint = 5;
 const THEME: jint = 6;
+const LOCK: jint = 7;
+
+/// `BACKUP` or `RESTORE`, and the file that was picked for it. Picking a file leaves the app, which
+/// locks it, and nothing may be read or written until it is unlocked again.
+static PICKED: Mutex<Option<(jint, Global<JObject<'static>>)>> = Mutex::new(None);
 
 /// Result of a finished backup or restore, on its way from the worker to the UI thread.
 static MESSAGE: Mutex<Option<String>> = Mutex::new(None);
@@ -34,13 +41,14 @@ pub extern "system" fn Java_org_jafna_app_ListActivity_onCreate<'l>(
     native(env, |env| {
         theme::apply(env, &this)?;
         call_super!(env, this, "onCreate", "(Landroid/os/Bundle;)V", &state)?;
+        lock::hide_from_recents(env, &this)?;
         // Some launchers start a second copy on top of an open note. Closing it shows the note
         // again, and means there is never more than one editor per note.
         if !call!(env, this, "isTaskRoot", "()Z")?.z()? {
             call!(env, this, "finish", "()V")?;
             return Ok(());
         }
-        *SCREEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(env.new_weak_ref(&this)?);
+        put(&SCREEN, env.new_weak_ref(&this)?);
         build(env, &this)
     })
 }
@@ -50,16 +58,25 @@ fn build(env: &mut Env, this: &JObject) -> Result<()> {
     let root = ui.root(env)?;
 
     let title = ui.label(env, "JAFNA", 24.0)?;
+    let locked = lock::is_on(env, this)?;
+    let lock = ui.button(env, LOCK, if locked { "Lock: on" } else { "Lock: off" })?;
     let theme = ui.button(env, THEME, "Theme")?;
     let backup = ui.button(env, BACKUP, "Back up")?;
     let restore = ui.button(env, RESTORE, "Restore")?;
-    let buttons = ui.bar(env, &[(&theme, 0.0), (&backup, 0.0), (&restore, 0.0)])?;
+    let buttons = ui.bar(env, &[(&lock, 0.0), (&theme, 0.0), (&backup, 0.0), (&restore, 0.0)])?;
     let header = ui.bar(env, &[(&title, 1.0), (&buttons, 0.0)])?;
     ui::add(env, &root, &header, MATCH, WRAP, 0.0)?;
 
     let list = new!(env, "android/widget/ListView", "(Landroid/content/Context;)V", this)?;
     call!(env, list, "setId", "(I)V", LIST)?;
-    call!(env, list, "setOnItemClickListener", "(Landroid/widget/AdapterView$OnItemClickListener;)V", this,)?;
+    call!(env, list, "setOnItemClickListener", "(Landroid/widget/AdapterView$OnItemClickListener;)V", this)?;
+    call!(
+        env,
+        list,
+        "setMultiChoiceModeListener",
+        "(Landroid/widget/AbsListView$MultiChoiceModeListener;)V",
+        this,
+    )?;
     ui::add(env, &root, &list, MATCH, 0, 1.0)?;
     let empty = ui.label(env, "No notes yet.", 16.0)?;
     ui::add(env, &root, &empty, MATCH, 0, 1.0)?;
@@ -76,11 +93,41 @@ fn build(env: &mut Env, this: &JObject) -> Result<()> {
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_jafna_app_ListActivity_onStart<'l>(env: EnvUnowned<'l>, this: JObject<'l>) {
+    native(env, |env| {
+        call_super!(env, this, "onStart", "()V")?;
+        lock::started(env, &this)
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_jafna_app_ListActivity_onResume<'l>(env: EnvUnowned<'l>, this: JObject<'l>) {
     native(env, |env| {
         call_super!(env, this, "onResume", "()V")?;
-        refresh(env, &this)
+        refresh(env, &this)?;
+        lock::resumed(env, &this)?;
+        if !lock::is_locked(env, &this)?
+            && let Some((request, uri)) = take(&PICKED)
+        {
+            transfer(env, &this, request, uri)?;
+        }
+        Ok(())
     })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_jafna_app_ListActivity_onStop<'l>(env: EnvUnowned<'l>, this: JObject<'l>) {
+    native(env, |env| {
+        call_super!(env, this, "onStop", "()V")?;
+        lock::stopped(env, &this)
+    })
+}
+
+/// Ends the selection, if there is one. From here on, holding a note starts a new one.
+fn select_none(env: &mut Env, list: &JObject) -> Result<()> {
+    const CHOICE_MODE_MULTIPLE_MODAL: jint = 3;
+    call!(env, list, "setChoiceMode", "(I)V", CHOICE_MODE_MULTIPLE_MODAL)?;
+    Ok(())
 }
 
 /// Reads the notes from disk and shows them.
@@ -88,6 +135,8 @@ fn refresh(env: &mut Env, this: &JObject) -> Result<()> {
     let Some(list) = ui::find(env, this, LIST)? else {
         return Ok(());
     };
+    // The selection is a list of positions, and those may belong to other notes in a moment.
+    select_none(env, &list)?;
     let (notes, unreadable) = match ui::store(env, this)?.load_all() {
         Ok(loaded) => (loaded.notes, loaded.unreadable),
         Err(e) => return ui::toast(env, this, &format!("Could not read your notes: {e}")),
@@ -100,23 +149,20 @@ fn refresh(env: &mut Env, this: &JObject) -> Result<()> {
         env.with_local_frame(16, |env| add_row(env, &rows, note))?;
     }
     let string = env.find_class(jni_str!("java/lang/String"))?;
-    let columns = env.new_object_array(2, &string, JObject::null())?;
-    for (i, name) in ["title", "preview"].into_iter().enumerate() {
-        let name = JString::from_str(env, name)?;
-        columns.set_element(env, i, &name)?;
-    }
-    let views = env.new_int_array(2)?;
+    let column = JString::from_str(env, "title")?;
+    let columns = env.new_object_array(1, &string, &column)?;
+    let views = env.new_int_array(1)?;
     const TEXT1: jint = 0x0102_0014;
-    const TEXT2: jint = 0x0102_0015;
-    views.set_region(env, 0, &[TEXT1, TEXT2])?;
-    const SIMPLE_LIST_ITEM_2: jint = 0x0109_0004;
+    views.set_region(env, 0, &[TEXT1])?;
+    // A line of text that changes colour when it is selected.
+    const SIMPLE_LIST_ITEM_ACTIVATED_1: jint = 0x0109_0016;
     let adapter = new!(
         env,
         "android/widget/SimpleAdapter",
         "(Landroid/content/Context;Ljava/util/List;I[Ljava/lang/String;[I)V",
         this,
         &rows,
-        SIMPLE_LIST_ITEM_2,
+        SIMPLE_LIST_ITEM_ACTIVATED_1,
         &columns,
         &views,
     )?;
@@ -134,11 +180,10 @@ fn refresh(env: &mut Env, this: &JObject) -> Result<()> {
 
 fn add_row(env: &mut Env, rows: &JObject, note: &Note) -> Result<()> {
     let row = new!(env, "java/util/HashMap", "()V")?;
-    let (title, preview) = note.content.summary();
-    for (key, value) in [("title", title), ("preview", preview), ("id", note.id.to_string())] {
+    for (key, value) in [("title", note.content.label()), ("id", note.id.to_string())] {
         let key = JString::from_str(env, key)?;
         let value = JString::from_str(env, value)?;
-        call!(env, row, "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", &key, &value,)?;
+        call!(env, row, "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", &key, &value)?;
     }
     call!(env, rows, "add", "(Ljava/lang/Object;)Z", &row)?;
     Ok(())
@@ -154,14 +199,125 @@ pub extern "system" fn Java_org_jafna_app_ListActivity_onItemClick<'l>(
     _row: jlong,
 ) {
     native(env, |env| {
-        let row = call!(env, list, "getItemAtPosition", "(I)Ljava/lang/Object;", position)?.l()?;
-        let key = JString::from_str(env, "id")?;
-        let id = call!(env, row, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", &key)?.l()?;
-        match ui::to_string(env, &id)?.parse() {
-            Ok(id) => open(env, &this, id, false),
-            Err(_) => Ok(()),
-        }
+        let id = id_at(env, &list, position)?;
+        open(env, &this, id, false)
     })
+}
+
+/// The note in a row of the list.
+fn id_at(env: &mut Env, list: &JObject, position: jint) -> Result<i64> {
+    let row = call!(env, list, "getItemAtPosition", "(I)Ljava/lang/Object;", position)?.l()?;
+    let key = JString::from_str(env, "id")?;
+    let id = call!(env, row, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", &key)?.l()?;
+    ui::to_string(env, &id)?.parse().map_err(|_| Error::ParseFailed("a row without a note".into()))
+}
+
+/// A note was held, so Android wants to show the bar for the selection. True means go ahead.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_jafna_app_ListActivity_onCreateActionMode<'l>(
+    env: EnvUnowned<'l>,
+    _this: JObject<'l>,
+    _mode: JObject<'l>,
+    menu: JObject<'l>,
+) -> jboolean {
+    native(env, |env| {
+        let delete = JString::from_str(env, "Delete")?;
+        let item =
+            call!(env, menu, "add", "(Ljava/lang/CharSequence;)Landroid/view/MenuItem;", &delete)?.l()?;
+        const SHOW_AS_ACTION_ALWAYS: jint = 2;
+        call!(env, item, "setShowAsAction", "(I)V", SHOW_AS_ACTION_ALWAYS)?;
+        Ok(true)
+    })
+}
+
+/// Android insists on this method. False means the bar did not change.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_jafna_app_ListActivity_onPrepareActionMode<'l>(
+    _env: EnvUnowned<'l>,
+    _this: JObject<'l>,
+    _mode: JObject<'l>,
+    _menu: JObject<'l>,
+) -> jboolean {
+    false
+}
+
+/// Android insists on this one too. The list clears its own selection.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_jafna_app_ListActivity_onDestroyActionMode<'l>(
+    _env: EnvUnowned<'l>,
+    _this: JObject<'l>,
+    _mode: JObject<'l>,
+) {
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_jafna_app_ListActivity_onItemCheckedStateChanged<'l>(
+    env: EnvUnowned<'l>,
+    this: JObject<'l>,
+    mode: JObject<'l>,
+    _position: jint,
+    _row: jlong,
+    _checked: jboolean,
+) {
+    native(env, |env| {
+        let count = selected(env, &this)?.len();
+        let title = JString::from_str(env, format!("{count} selected"))?;
+        call!(env, mode, "setTitle", "(Ljava/lang/CharSequence;)V", &title)?;
+        Ok(())
+    })
+}
+
+/// Delete, the only button in the bar.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_jafna_app_ListActivity_onActionItemClicked<'l>(
+    env: EnvUnowned<'l>,
+    this: JObject<'l>,
+    _mode: JObject<'l>,
+    _item: JObject<'l>,
+) -> jboolean {
+    native(env, |env| {
+        let count = selected(env, &this)?.len();
+        ui::confirm_delete(env, &this, &format!("Delete {}?", plural(count)))?;
+        Ok(true)
+    })
+}
+
+/// The positions of the selected notes.
+fn selected(env: &mut Env, this: &JObject) -> Result<Vec<jint>> {
+    let Some(list) = ui::find(env, this, LIST)? else {
+        return Ok(Vec::new());
+    };
+    // Android keeps a position and a flag for every note that was ever tapped.
+    let checked = call!(env, list, "getCheckedItemPositions", "()Landroid/util/SparseBooleanArray;")?.l()?;
+    if checked.is_null() {
+        return Ok(Vec::new());
+    }
+    let mut positions = Vec::new();
+    for i in 0..call!(env, checked, "size", "()I")?.i()? {
+        if call!(env, checked, "valueAt", "(I)Z", i)?.z()? {
+            positions.push(call!(env, checked, "keyAt", "(I)I", i)?.i()?);
+        }
+    }
+    Ok(positions)
+}
+
+fn delete_selected(env: &mut Env, this: &JObject) -> Result<()> {
+    let Some(list) = ui::find(env, this, LIST)? else {
+        return Ok(());
+    };
+    let store = ui::store(env, this)?;
+    let mut problem = None;
+    for position in selected(env, this)? {
+        let id = env.with_local_frame(16, |env| id_at(env, &list, position))?;
+        if let Err(e) = store.delete(id) {
+            problem = Some(e);
+        }
+    }
+    refresh(env, this)?;
+    match problem {
+        Some(e) => ui::toast(env, this, &format!("Could not delete everything: {e}")),
+        None => Ok(()),
+    }
 }
 
 fn open(env: &mut Env, this: &JObject, id: i64, checklist: bool) -> Result<()> {
@@ -200,6 +356,8 @@ pub extern "system" fn Java_org_jafna_app_ListActivity_onClick__Landroid_view_Vi
             }
             BACKUP | RESTORE => pick_file(env, &this, id),
             THEME => pick_theme(env, &this),
+            LOCK => lock::switch(env, &this),
+            lock::UNLOCK => lock::unlock(env, &this),
             _ => Ok(()),
         }
     })
@@ -229,7 +387,7 @@ fn pick_theme(env: &mut Env, this: &JObject) -> Result<()> {
     Ok(())
 }
 
-/// `onClick(DialogInterface, int)`: a theme was picked.
+/// `onClick(DialogInterface, int)`: Delete was confirmed or a theme was picked.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_jafna_app_ListActivity_onClick__Landroid_content_DialogInterface_2I<'l>(
     env: EnvUnowned<'l>,
@@ -239,6 +397,14 @@ pub extern "system" fn Java_org_jafna_app_ListActivity_onClick__Landroid_content
 ) {
     native(env, |env| {
         call!(env, dialog, "dismiss", "()V")?;
+        // The dialog can still be open from before the app was locked.
+        if lock::is_locked(env, &this)? {
+            return Ok(());
+        }
+        const BUTTON_POSITIVE: jint = -1;
+        if index == BUTTON_POSITIVE {
+            return delete_selected(env, &this);
+        }
         let Some(theme) = usize::try_from(index).ok().and_then(|i| Theme::ALL.get(i)) else {
             return Ok(());
         };
@@ -312,9 +478,11 @@ pub extern "system" fn Java_org_jafna_app_ListActivity_onActivityResult<'l>(
     data: JObject<'l>,
 ) {
     native(env, |env| {
-        call_super!(env, this, "onActivityResult", "(IILandroid/content/Intent;)V", request, result, &data,)?;
-        const RESULT_OK: jint = -1;
-        if result != RESULT_OK || data.is_null() {
+        call_super!(env, this, "onActivityResult", "(IILandroid/content/Intent;)V", request, result, &data)?;
+        if lock::answered(env, &this, request, result == ui::RESULT_OK)? {
+            return Ok(());
+        }
+        if result != ui::RESULT_OK || data.is_null() {
             return Ok(());
         }
         let uri = call!(env, data, "getData", "()Landroid/net/Uri;")?.l()?;
@@ -322,44 +490,59 @@ pub extern "system" fn Java_org_jafna_app_ListActivity_onActivityResult<'l>(
             return Ok(());
         }
 
-        // The chosen file may be in the cloud, and waiting for a download on the UI thread would
-        // freeze the app. Local references die when this method returns, so the worker thread gets
-        // global ones.
-        let vm = env.get_java_vm()?;
-        let this = env.new_global_ref(&this)?;
-        let uri = env.new_global_ref(&uri)?;
-        std::thread::spawn(move || {
-            vm.attach_current_thread(|env| -> Result<()> {
-                let (this, uri): (&JObject, &JObject) = (this.as_obj(), uri.as_obj());
-                let outcome =
-                    if request == BACKUP { back_up(env, this, uri) } else { restore(env, this, uri) };
-                let message = outcome.unwrap_or_else(|e| {
-                    // Clears the Java exception too, and keeps its message for the user.
-                    let e = env.exception_catch().err().unwrap_or(e);
-                    let what = if request == BACKUP { "Backup" } else { "Restore" };
-                    format!("{what} failed. {}", reason(&e))
-                });
-                *MESSAGE.lock().unwrap_or_else(|e| e.into_inner()) = Some(message);
-                call!(env, this, "runOnUiThread", "(Ljava/lang/Runnable;)V", this)?;
-                Ok(())
-            })
-        });
+        // `onResume` comes right after this, and starts the work once the app is unlocked.
+        put(&PICKED, (request, env.new_global_ref(&uri)?));
         Ok(())
     })
+}
+
+/// Backs up to, or restores from, the picked file. It may be in the cloud, and waiting for a
+/// download on the UI thread would freeze the app, so a worker thread does it.
+fn transfer(env: &mut Env, this: &JObject, request: jint, uri: Global<JObject<'static>>) -> Result<()> {
+    let vm = env.get_java_vm()?;
+    // Local references die when this method returns, so the thread gets a global one.
+    let this = env.new_global_ref(this)?;
+    std::thread::spawn(move || {
+        vm.attach_current_thread(|env| -> Result<()> {
+            let (this, uri): (&JObject, &JObject) = (this.as_obj(), uri.as_obj());
+            let outcome = if request == BACKUP { back_up(env, this, uri) } else { restore(env, this, uri) };
+            let message = outcome.unwrap_or_else(|e| {
+                // Clears the Java exception too, and keeps its message for the user.
+                let e = env.exception_catch().err().unwrap_or(e);
+                let what = if request == BACKUP { "Backup" } else { "Restore" };
+                format!("{what} failed. {}", reason(&e))
+            });
+            put(&MESSAGE, message);
+            call!(env, this, "runOnUiThread", "(Ljava/lang/Runnable;)V", this)?;
+            Ok(())
+        })
+    });
+    Ok(())
+}
+
+fn put<T>(slot: &Mutex<Option<T>>, value: T) {
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(value);
+}
+
+fn take<T>(slot: &Mutex<Option<T>>) -> Option<T> {
+    slot.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
 /// Called on the UI thread when a backup or restore has finished.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_jafna_app_ListActivity_run<'l>(env: EnvUnowned<'l>, this: JObject<'l>) {
     native(env, |env| {
-        let newest = match &*SCREEN.lock().unwrap_or_else(|e| e.into_inner()) {
-            Some(screen) => screen.upgrade_local(env)?,
+        let newest = match take(&SCREEN) {
+            Some(screen) => {
+                let newest = screen.upgrade_local(env)?;
+                put(&SCREEN, screen);
+                newest
+            }
             None => None,
         };
         let this = newest.unwrap_or(this);
         refresh(env, &this)?;
-        let message = MESSAGE.lock().unwrap_or_else(|e| e.into_inner()).take();
-        match message {
+        match take(&MESSAGE) {
             Some(message) => ui::toast(env, &this, &message),
             None => Ok(()),
         }
@@ -415,7 +598,7 @@ fn back_up(env: &mut Env, this: &JObject, uri: &JObject) -> Result<String> {
 fn restore(env: &mut Env, this: &JObject, uri: &JObject) -> Result<String> {
     let resolver = call!(env, this, "getContentResolver", "()Landroid/content/ContentResolver;")?.l()?;
     let stream =
-        call!(env, resolver, "openInputStream", "(Landroid/net/Uri;)Ljava/io/InputStream;", uri,)?.l()?;
+        call!(env, resolver, "openInputStream", "(Landroid/net/Uri;)Ljava/io/InputStream;", uri)?.l()?;
     // The picker shows every file, so do not try to load somebody's holiday video.
     const MAX_BYTES: usize = 64 * 1024 * 1024;
     const CHUNK: usize = 64 * 1024;

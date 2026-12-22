@@ -1,4 +1,5 @@
-//! `cargo apk` builds, packages and signs the app. It uses the Android SDK tools directly.
+//! `cargo apk` builds, packages and signs the app. It uses the Android SDK tools directly. The result
+//! is one APK for each CPU architecture, and one with all of them that runs on any phone.
 
 mod dex;
 
@@ -24,15 +25,23 @@ const CLASSES: [Class; 2] = [
             "Landroid/view/View$OnClickListener;",
             "Landroid/content/DialogInterface$OnClickListener;",
             "Landroid/widget/AdapterView$OnItemClickListener;",
+            "Landroid/widget/AbsListView$MultiChoiceModeListener;",
             "Ljava/lang/Runnable;",
         ],
         natives: &[
             Native("onCreate", &["Landroid/os/Bundle;"], "V"),
+            Native("onStart", &[], "V"),
+            Native("onStop", &[], "V"),
             Native("onResume", &[], "V"),
             Native("onActivityResult", &["I", "I", "Landroid/content/Intent;"], "V"),
             Native("onClick", &["Landroid/view/View;"], "V"),
             Native("onClick", &["Landroid/content/DialogInterface;", "I"], "V"),
             Native("onItemClick", &["Landroid/widget/AdapterView;", "Landroid/view/View;", "I", "J"], "V"),
+            Native("onCreateActionMode", &["Landroid/view/ActionMode;", "Landroid/view/Menu;"], "Z"),
+            Native("onPrepareActionMode", &["Landroid/view/ActionMode;", "Landroid/view/Menu;"], "Z"),
+            Native("onDestroyActionMode", &["Landroid/view/ActionMode;"], "V"),
+            Native("onItemCheckedStateChanged", &["Landroid/view/ActionMode;", "I", "J", "Z"], "V"),
+            Native("onActionItemClicked", &["Landroid/view/ActionMode;", "Landroid/view/MenuItem;"], "Z"),
             Native("run", &[], "V"),
         ],
     },
@@ -49,7 +58,11 @@ const CLASSES: [Class; 2] = [
         ],
         natives: &[
             Native("onCreate", &["Landroid/os/Bundle;"], "V"),
+            Native("onStart", &[], "V"),
+            Native("onStop", &[], "V"),
+            Native("onResume", &[], "V"),
             Native("onPause", &[], "V"),
+            Native("onActivityResult", &["I", "I", "Landroid/content/Intent;"], "V"),
             Native("beforeTextChanged", &["Ljava/lang/CharSequence;", "I", "I", "I"], "V"),
             Native("onTextChanged", &["Ljava/lang/CharSequence;", "I", "I", "I"], "V"),
             Native("afterTextChanged", &["Landroid/text/Editable;"], "V"),
@@ -89,7 +102,7 @@ fn main() -> Result<()> {
 
     println!("Packaging");
     let resources = work.join("resources.zip");
-    let unaligned = work.join("unaligned.apk");
+    let base = work.join("base.apk");
     run(Command::new(tools.join("aapt2"))
         .args(["compile", "--dir"])
         .arg(root.join("android/res"))
@@ -104,38 +117,55 @@ fn main() -> Result<()> {
         .args(["--version-name", env!("CARGO_PKG_VERSION")])
         .args(["--version-code", &version_code()?.to_string()])
         .arg("-o")
-        .arg(&unaligned)
+        .arg(&base)
         .arg(&resources))?;
 
     fs::write(work.join("classes.dex"), dex::build(&CLASSES, "jafna"))?;
-    // The libraries are compressed, and Android unpacks only the one the phone needs. That makes both
-    // the download and the installed app smaller. `M` leaves out the manifest that Java archives have and APKs do not need.
-    run(Command::new(java.with_file_name(format!("jar{}", env::consts::EXE_SUFFIX)))
-        .current_dir(&work)
-        .args(["ufM", "unaligned.apk", "classes.dex", "lib"]))?;
+    let jar = java.with_file_name(format!("jar{}", env::consts::EXE_SUFFIX));
+    // `M` leaves out the manifest that Java archives have and APKs do not need.
+    run(Command::new(&jar).current_dir(&work).args(["ufM", "base.apk", "classes.dex"]))?;
 
-    let aligned = work.join("aligned.apk");
-    run(Command::new(tools.join("zipalign")).args(["-f", "-P", "16", "4"]).arg(&unaligned).arg(&aligned))?;
+    // The libraries are compressed, and Android unpacks only the one the phone needs. That makes
+    // both the download and the installed app smaller.
+    let single = ABIS.map(|abi| (format!("jafna-{abi}.apk"), format!("lib/{abi}")));
+    let mut names = Vec::new();
+    for (name, libs) in single.into_iter().chain([("jafna.apk".into(), "lib".into())]) {
+        fs::copy(&base, work.join("unaligned.apk"))?;
+        run(Command::new(&jar).current_dir(&work).args(["ufM", "unaligned.apk", &libs]))?;
+        run(Command::new(tools.join("zipalign")).current_dir(&work).args([
+            "-f",
+            "-P",
+            "16",
+            "4",
+            "unaligned.apk",
+            &name,
+        ]))?;
+        names.push(name);
+    }
 
-    let apk = dist.join("jafna.apk");
-    let mut sign = Command::new(java);
-    sign.arg("-jar").arg(tools.join("lib/apksigner.jar")).arg("sign");
     let release_key = root.join("release.jks");
-    if release_key.exists() {
-        // apksigner asks for the password itself, so it never passes through this program.
+    let (key, password) = if release_key.exists() {
         println!("Signing with release.jks");
-        sign.arg("--ks").arg(&release_key);
+        // Without the variable, apksigner asks for the password. Neither way passes it through here.
+        (release_key, env::var_os("KEY_PASSWORD").map(|_| "env:KEY_PASSWORD"))
     } else {
         println!("Signing with the Android debug key (no release.jks found)");
         let home = env::home_dir().ok_or("no home directory")?;
-        sign.arg("--ks").arg(home.join(".android/debug.keystore")).args(["--ks-pass", "pass:android"]);
+        (home.join(".android/debug.keystore"), Some("pass:android"))
+    };
+    for name in names {
+        let apk = dist.join(&name);
+        let mut sign = Command::new(&java);
+        // apksigner uses a small native library, and newer Java versions warn about that.
+        sign.args(["--enable-native-access=ALL-UNNAMED", "-jar"]).arg(tools.join("lib/apksigner.jar"));
+        sign.args(["sign", "--v1-signing-enabled", "false", "--v4-signing-enabled", "false"]);
+        sign.arg("--ks").arg(&key);
+        if let Some(password) = password {
+            sign.args(["--ks-pass", password]);
+        }
+        run(sign.arg("--out").arg(&apk).arg(work.join(&name)))?;
+        println!("Built {} ({} KB)", apk.display(), fs::metadata(&apk)?.len() / 1024);
     }
-    run(sign
-        .args(["--v1-signing-enabled", "false", "--v4-signing-enabled", "false", "--out"])
-        .arg(&apk)
-        .arg(&aligned))?;
-
-    println!("Built {} ({} KB)", apk.display(), fs::metadata(&apk)?.len() / 1024);
     Ok(())
 }
 

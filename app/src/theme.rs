@@ -52,10 +52,7 @@ impl Theme {
         }
         // Android 12 and up shows a splash screen before any of our code runs. Without this it
         // would flash in the phone's colours instead of the chosen ones.
-        let sdk = env
-            .get_static_field(jni_str!("android/os/Build$VERSION"), jni_str!("SDK_INT"), jni_sig!("I"))?
-            .i()?;
-        if sdk >= 31 {
+        if ui::sdk(env)? >= 31 {
             let id = self.resource_id(env, activity)?;
             let splash = call!(env, activity, "getSplashScreen", "()Landroid/window/SplashScreen;")?.l()?;
             call!(env, splash, "setSplashScreenTheme", "(I)V", id)?;

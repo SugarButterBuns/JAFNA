@@ -1,12 +1,12 @@
 //! The second screen: one note, as text or as a checklist.
 //!
 //! There is no save button. The note is written within a few seconds of a change and whenever the
-//! screen is left. While nobody changes anything, nothing runs. The widgets and the file on disk hold all the state, so nothing has to be kept
-//! in step on the Rust side.
+//! screen is left. While nobody changes anything, nothing runs. The widgets and the file on disk
+//! hold all the state, so nothing has to be kept in step on the Rust side.
 
 use crate::note::{Body, Content, Item};
-use crate::theme;
 use crate::ui::{self, HORIZONTAL, MATCH, Ui, VERTICAL, WRAP, call, call_super, native, new};
+use crate::{lock, theme};
 use jni::errors::Result;
 use jni::objects::{JObject, JString};
 use jni::sys::{jboolean, jint, jlong};
@@ -43,6 +43,7 @@ pub extern "system" fn Java_org_jafna_app_NoteActivity_onCreate<'l>(
         SAVE_PENDING.store(false, Relaxed);
         theme::apply(env, &this)?;
         call_super!(env, this, "onCreate", "(Landroid/os/Bundle;)V", &state)?;
+        lock::hide_from_recents(env, &this)?;
         let id = note_id(env, &this)?;
         let (content, is_new) = match ui::store(env, &this)?.load(id) {
             Ok(Some(note)) => (note.content, false),
@@ -68,6 +69,46 @@ pub extern "system" fn Java_org_jafna_app_NoteActivity_onCreate<'l>(
         let window = call!(env, this, "getWindow", "()Landroid/view/Window;")?.l()?;
         call!(env, window, "setSoftInputMode", "(I)V", ADJUST_RESIZE | keyboard)?;
         build(env, &this, &content, is_new)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_jafna_app_NoteActivity_onStart<'l>(env: EnvUnowned<'l>, this: JObject<'l>) {
+    native(env, |env| {
+        call_super!(env, this, "onStart", "()V")?;
+        lock::started(env, &this)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_jafna_app_NoteActivity_onStop<'l>(env: EnvUnowned<'l>, this: JObject<'l>) {
+    native(env, |env| {
+        call_super!(env, this, "onStop", "()V")?;
+        lock::stopped(env, &this)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_jafna_app_NoteActivity_onResume<'l>(env: EnvUnowned<'l>, this: JObject<'l>) {
+    native(env, |env| {
+        call_super!(env, this, "onResume", "()V")?;
+        lock::resumed(env, &this)
+    })
+}
+
+/// The answer from Android's unlock screen.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_jafna_app_NoteActivity_onActivityResult<'l>(
+    env: EnvUnowned<'l>,
+    this: JObject<'l>,
+    request: jint,
+    result: jint,
+    data: JObject<'l>,
+) {
+    native(env, |env| {
+        call_super!(env, this, "onActivityResult", "(IILandroid/content/Intent;)V", request, result, &data)?;
+        lock::answered(env, &this, request, result == ui::RESULT_OK)?;
+        Ok(())
     })
 }
 
@@ -384,7 +425,8 @@ pub extern "system" fn Java_org_jafna_app_NoteActivity_onClick__Landroid_view_Vi
                     changed(env, &this)?;
                 }
             }
-            DELETE => confirm_delete(env, &this)?,
+            DELETE => ui::confirm_delete(env, &this, "Delete this note?")?,
+            lock::UNLOCK => lock::unlock(env, &this)?,
             ADD_ITEM => {
                 if let Some(rows) = ui::find(env, &this, ITEMS)? {
                     let end = call!(env, rows, "getChildCount", "()I")?.i()?;
@@ -410,38 +452,6 @@ fn add_empty_row(env: &mut Env, this: &JObject, rows: &JObject, index: jint) -> 
     add_row(env, &ui, rows, &item, Some(index))
 }
 
-fn confirm_delete(env: &mut Env, this: &JObject) -> Result<()> {
-    let builder = new!(env, "android/app/AlertDialog$Builder", "(Landroid/content/Context;)V", this)?;
-    let message = JString::from_str(env, "Delete this note?")?;
-    let delete = JString::from_str(env, "Delete")?;
-    let cancel = JString::from_str(env, "Cancel")?;
-    call!(
-        env,
-        builder,
-        "setMessage",
-        "(Ljava/lang/CharSequence;)Landroid/app/AlertDialog$Builder;",
-        &message,
-    )?;
-    call!(
-        env,
-        builder,
-        "setPositiveButton",
-        "(Ljava/lang/CharSequence;Landroid/content/DialogInterface$OnClickListener;)Landroid/app/AlertDialog$Builder;",
-        &delete,
-        this,
-    )?;
-    call!(
-        env,
-        builder,
-        "setNegativeButton",
-        "(Ljava/lang/CharSequence;Landroid/content/DialogInterface$OnClickListener;)Landroid/app/AlertDialog$Builder;",
-        &cancel,
-        &JObject::null(),
-    )?;
-    call!(env, builder, "show", "()Landroid/app/AlertDialog;")?;
-    Ok(())
-}
-
 /// `onClick(DialogInterface, int)`: the Delete button of the confirmation. Cancel has no listener.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_jafna_app_NoteActivity_onClick__Landroid_content_DialogInterface_2I<'l>(
@@ -451,6 +461,10 @@ pub extern "system" fn Java_org_jafna_app_NoteActivity_onClick__Landroid_content
     _button: jint,
 ) {
     native(env, |env| {
+        // The question can still be open from before the app was locked.
+        if lock::is_locked(env, &this)? {
+            return Ok(());
+        }
         let id = note_id(env, &this)?;
         if let Err(e) = ui::store(env, &this)?.delete(id) {
             return ui::toast(env, &this, &format!("Could not delete: {e}"));

@@ -1,13 +1,12 @@
 //! Notes on disk: one small JSON file each, so a damaged file can only ever cost one note.
 
 use crate::note::{Content, Note};
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
-
-use serde::{Deserialize, Serialize};
 
 pub struct Store {
     dir: PathBuf,
@@ -19,7 +18,7 @@ pub struct Loaded {
     pub unreadable: usize,
 }
 
-// The app used to have another name. This stays, so that older backups can still be restored.
+/// The app used to have another name. This stays, so that older backups can still be restored.
 const FORMAT: &str = "plain-notes-backup";
 const VERSION: u32 = 1;
 
@@ -103,11 +102,15 @@ impl Store {
     /// not, so a crash or a dead battery leaves the old note or the new one, never half of one.
     fn write(&self, note: &Note) -> io::Result<()> {
         let temporary = self.dir.join(format!("{}.tmp", note.id));
-        let mut file = File::create(&temporary)?;
-        file.write_all(&serde_json::to_vec(note)?)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary, self.path(note.id))
+        let bytes = serde_json::to_vec(note)?;
+        let written = File::create(&temporary)
+            .and_then(|mut file| file.write_all(&bytes).and_then(|()| file.sync_all()))
+            .and_then(|()| fs::rename(&temporary, self.path(note.id)));
+        if written.is_err() {
+            // Most likely the storage is full, and half a file would only make that worse.
+            _ = fs::remove_file(&temporary);
+        }
+        written
     }
 
     pub fn backup(notes: Vec<Note>) -> io::Result<Vec<u8>> {
@@ -246,5 +249,15 @@ mod tests {
         assert!(t.0.restore(br#"{"format":"x","version":1,"notes":[]}"#).is_err());
         let newer = format!(r#"{{"format":"{FORMAT}","version":2,"notes":[]}}"#);
         assert!(t.0.restore(newer.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn a_failed_save_leaves_nothing_behind() {
+        let t = Temp::new();
+        // A folder with the note's name makes the final rename fail.
+        fs::create_dir_all(t.0.path(1).join("in the way")).unwrap();
+        let note = Note { id: 1, modified: 0, content: Content::empty(false) };
+        assert!(t.0.write(&note).is_err());
+        assert_eq!(fs::read_dir(&t.0.dir).unwrap().count(), 1);
     }
 }

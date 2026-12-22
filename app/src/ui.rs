@@ -49,6 +49,9 @@ pub const WRAP: jint = -2;
 pub const HORIZONTAL: jint = 0;
 pub const VERTICAL: jint = 1;
 
+/// How Android's other screens report success to `onActivityResult`.
+pub const RESULT_OK: jint = -1;
+
 pub const PACKAGE: &str = "org.jafna.app";
 
 /// Runs the body of a native method and passes any error on to Java as an exception.
@@ -193,6 +196,45 @@ pub fn get_text(env: &mut Env, view: &JObject) -> Result<String> {
 pub fn to_string(env: &mut Env, object: &JObject) -> Result<String> {
     let text = call!(env, object, "toString", "()Ljava/lang/String;")?.l()?;
     env.cast_local::<JString>(text)?.try_to_string(env)
+}
+
+/// Android's version number, such as 24 for Android 7.0.
+pub fn sdk(env: &mut Env) -> Result<jint> {
+    env.get_static_field(jni_str!("android/os/Build$VERSION"), jni_str!("SDK_INT"), jni_sig!("I"))?.i()
+}
+
+/// Asks before deleting. The activity's `onClick(DialogInterface, int)` hears about Delete, and
+/// Cancel does nothing.
+pub fn confirm_delete(env: &mut Env, activity: &JObject, question: &str) -> Result<()> {
+    let builder = new!(env, "android/app/AlertDialog$Builder", "(Landroid/content/Context;)V", activity)?;
+    let question = JString::from_str(env, question)?;
+    let delete = JString::from_str(env, "Delete")?;
+    let cancel = JString::from_str(env, "Cancel")?;
+    call!(
+        env,
+        builder,
+        "setMessage",
+        "(Ljava/lang/CharSequence;)Landroid/app/AlertDialog$Builder;",
+        &question,
+    )?;
+    call!(
+        env,
+        builder,
+        "setPositiveButton",
+        "(Ljava/lang/CharSequence;Landroid/content/DialogInterface$OnClickListener;)Landroid/app/AlertDialog$Builder;",
+        &delete,
+        activity,
+    )?;
+    call!(
+        env,
+        builder,
+        "setNegativeButton",
+        "(Ljava/lang/CharSequence;Landroid/content/DialogInterface$OnClickListener;)Landroid/app/AlertDialog$Builder;",
+        &cancel,
+        &JObject::null(),
+    )?;
+    call!(env, builder, "show", "()Landroid/app/AlertDialog;")?;
+    Ok(())
 }
 
 /// A short message at the bottom of the screen.

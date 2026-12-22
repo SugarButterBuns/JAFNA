@@ -46,32 +46,18 @@ impl Content {
             }
     }
 
-    /// The two lines shown in the list of notes.
-    pub fn summary(&self) -> (String, String) {
-        let title = shorten(&self.title, 80);
-        match &self.body {
-            Body::Text(text) if title.is_empty() => {
-                // No title, so the first line that has something on it stands in for one.
-                let (first, rest) = text.trim_start().split_once('\n').unwrap_or((text, ""));
-                (or_empty(shorten(first, 80)), shorten(rest, 120))
-            }
-            Body::Text(text) => (title, shorten(text, 120)),
+    /// The line shown in the list of notes: the title, or else the first line that has something
+    /// on it.
+    pub fn label(&self) -> String {
+        let first = match &self.body {
+            _ if !self.title.trim().is_empty() => &self.title,
+            Body::Text(text) => text.trim_start().lines().next().unwrap_or(""),
             Body::Checklist(items) => {
-                let done = items.iter().filter(|i| i.done).count();
-                let mut preview = format!("{done} of {} done", items.len());
-                let open: Vec<&str> = items
-                    .iter()
-                    .filter(|i| !i.done && !i.text.trim().is_empty())
-                    .take(20)
-                    .map(|i| i.text.trim())
-                    .collect();
-                if !open.is_empty() {
-                    preview = format!("{preview}: {}", open.join(", "));
-                }
-                let title = if title.is_empty() { "Checklist".into() } else { title };
-                (title, shorten(&preview, 120))
+                items.iter().map(|i| i.text.as_str()).find(|text| !text.trim().is_empty()).unwrap_or("")
             }
-        }
+        };
+        let label = shorten(first, 80);
+        if label.is_empty() { "Empty note".into() } else { label }
     }
 }
 
@@ -117,10 +103,6 @@ fn shorten(text: &str, max: usize) -> String {
     out
 }
 
-fn or_empty(title: String) -> String {
-    if title.is_empty() { "Empty note".into() } else { title }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,14 +121,15 @@ mod tests {
     }
 
     #[test]
-    fn summaries() {
-        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
-        assert_eq!(text("T", "a\nb").summary(), pair("T", "a b"));
-        assert_eq!(text("", "\n\nfirst\nsecond").summary(), pair("first", "second"));
-        assert_eq!(text("", "only").summary(), pair("only", ""));
-        assert_eq!(text("", " ").summary(), pair("Empty note", ""));
-        let list = Content { title: String::new(), body: Body::Text("[x] a\nb\nc".into()).toggled() };
-        assert_eq!(list.summary(), pair("Checklist", "1 of 3 done: b, c"));
+    fn labels() {
+        assert_eq!(text("T", "a\nb").label(), "T");
+        assert_eq!(text(" ", "\n\n first\nsecond").label(), "first");
+        assert_eq!(text("", " ").label(), "Empty note");
+        let list =
+            |title: &str| Content { title: title.into(), body: Body::Text("[x] a\nb".into()).toggled() };
+        assert_eq!(list("").label(), "a");
+        assert_eq!(list("Shopping").label(), "Shopping");
+        assert_eq!(Content::empty(true).label(), "Empty note");
     }
 
     #[test]

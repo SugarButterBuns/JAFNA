@@ -9,6 +9,8 @@ mod editor;
 #[cfg(target_os = "android")]
 mod list;
 #[cfg(target_os = "android")]
+mod lock;
+#[cfg(target_os = "android")]
 mod theme;
 #[cfg(target_os = "android")]
 mod ui;
