@@ -1,0 +1,6 @@
+[alias]
+apk = "run --quiet --package xtask --"
+
+# Smaller libraries: compact relocation tables, and one copy of functions that compile the same.
+[target.'cfg(target_os = "android")']
+rustflags = ["-Clink-arg=-Wl,--pack-dyn-relocs=android,--icf=all"]

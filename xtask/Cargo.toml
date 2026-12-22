@@ -1,0 +1,10 @@
+[package]
+name = "xtask"
+description = "Builds the APK, with no Gradle and no Java source"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+sha1 = "0.11"

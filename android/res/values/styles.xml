@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Light" parent="android:Theme.DeviceDefault.Light.NoActionBar">
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:statusBarColor">?android:attr/colorBackground</item>
+    </style>
+    <style name="Dark" parent="android:Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:statusBarColor">?android:attr/colorBackground</item>
+    </style>
+    <!-- Pure black, so the pixels of an OLED screen switch off. -->
+    <style name="OLED" parent="Dark">
+        <item name="android:colorBackground">@android:color/black</item>
+        <item name="android:windowBackground">@android:color/black</item>
+    </style>
+
+    <!-- Used until the user picks a theme. values-night has the dark version. -->
+    <style name="AppTheme" parent="Light" />
+</resources>
