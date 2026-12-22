@@ -78,7 +78,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jafna"
-version = "1.2.0"
+version = "1.0.0"
 dependencies = [
  "jni",
  "serde",
@@ -315,7 +315,7 @@ checksum = "9b39de7c7fe78858b0144c50c3fc000bab3be17d5e9b85b1053871693c7f7415"
 
 [[package]]
 name = "xtask"
-version = "1.2.0"
+version = "1.0.0"
 dependencies = [
  "sha1",
 ]
